@@ -1,0 +1,467 @@
+"""Collect public job listings and generate a local shortlist."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from html import escape, unescape
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import re
+import sqlite3
+from tempfile import NamedTemporaryFile
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.request import Request, urlopen
+
+
+ROOT = Path(__file__).resolve().parent
+NEW_MATCH_TARGET = 10
+ENDPOINTS = {
+    "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{}/jobs?content=true",
+    "lever": "https://api.lever.co/v0/postings/{}?mode=json",
+    "ashby": "https://api.ashbyhq.com/posting-api/job-board/{}",
+    "smartrecruiters": "https://api.smartrecruiters.com/v1/companies/{}/postings",
+}
+INDIA = r"\b(?:india|bengaluru|bangalore|hyderabad|pune|mumbai|chennai|gurugram|gurgaon|noida|delhi|kolkata|kochi|ahmedabad)\b"
+OFFICE_CITIES = r"\b(?:bengaluru|bangalore|hyderabad)\b"
+ROLE = r"\b(?:software (?:development )?(?:engineer|developer)|sde|backend|back.end|full.stack|java developer|python developer|(?:machine learning|ml|ai|genai|applied ai|nlp|data) (?:engineer|developer)|computer vision engineer)\b"
+SENIOR = r"\b(?:senior|sr\.?|staff|principal|lead|manager|director|architect|iii|iv|(?:engineer|sde)\s*[- ]?[34])\b"
+YEARS = re.compile(
+    r"\b(\d{1,2}(?:\.\d+)?)\s*(\+)?(?:\s*(?:years?|yrs?)?\s*(?:[-–—]|to)\s*(\d{1,2}(?:\.\d+)?)\s*(\+)?)?"
+    r"\s*(?:years?|yrs?|yoe)\b", re.I)
+
+
+def experience_limits(text):
+    text = re.sub(r"\btwo(?=\s+years?\b)", "2", text, flags=re.I)
+    text = re.sub(r"\byear\(s\)", "years", text, flags=re.I)
+    for match in YEARS.finditer(text):
+        low, plus, high, high_plus = match.groups()
+        context = text[match.end():match.end()+65]
+        if not (not context.strip(" .") or high or plus or high_plus or re.search(r"yoe", match[0], re.I)
+                or re.match(r"['’]?\s*(?:of\s+)?(?:experience|exp\b|working|building|developing|in\b|.*?\bexperience\b)", context, re.I)
+                or re.search(r"(?:experience|minimum|at least|exp)\s*(?:of)?\s*[:=-]?\s*$", text[max(0,match.start()-25):match.start()], re.I)):
+            continue
+        if re.search(r"(?:up to|at most|maximum(?: of)?)\s*$", text[max(0,match.start()-20):match.start()], re.I):
+            high, low = high or low, "0"
+        yield float(low), max(float(low), float(high or low)), bool(plus or high_plus)
+
+
+def experience_fits(text, profile):
+    actual = profile.get("professional_years", 1)
+    cap = profile["max_years"]
+    for low, high, _ in experience_limits(text):
+        if low > actual or high > cap:
+            return False
+    return True
+
+
+class PlainText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+@dataclass
+class Job:
+    company: str
+    title: str
+    location: str
+    description: str
+    url: str
+    published: datetime | None
+    remote: bool
+
+
+def normalize(source, company, row):
+    if source == "greenhouse":
+        title = row["title"]
+        location = (row.get("location") or {}).get("name")
+        description, url = row.get("content"), row.get("absolute_url")
+        published = row.get("first_published")
+        remote = False
+    elif source == "lever":
+        title = row["text"]
+        categories = row.get("categories") or {}
+        location = ", ".join(categories.get("allLocations") or [categories.get("location") or ""])
+        sections = [row.get("descriptionPlain") or row.get("description")]
+        for item in row.get("lists") or []:
+            sections.extend((item.get("text"), item.get("content")))
+        sections.append(row.get("additionalPlain") or row.get("additional"))
+        description = "\n".join(section for section in sections if section)
+        url, published = row.get("applyUrl") or row.get("hostedUrl"), None
+        remote = row.get("workplaceType") == "remote"
+    elif source == "smartrecruiters":
+        title = row["name"]
+        geo = row["location"]
+        remote = geo.get("remote") is True
+        location = ", ".join(filter(None, [geo.get("city"), "India"]))
+        sections = row.get("jobAd", {}).get("sections", {})
+        description = "\n".join(sections.get(key, {}).get("text", "")
+                                for key in ("jobDescription", "qualifications"))
+        url, published = row.get("postingUrl"), row.get("releasedDate")
+    else:
+        title, location = row["title"], row.get("location")
+        locations = [location or ""]
+        locations.extend(entry.get("location") or "" for entry in row.get("secondaryLocations") or [])
+        location = ", ".join(filter(None, locations))
+        description = row.get("descriptionPlain") or row.get("descriptionHtml")
+        url, published = row.get("applyUrl") or row.get("jobUrl"), row.get("publishedAt")
+        remote = row.get("workplaceType") == "Remote" or row.get("isRemote") is True
+    if not url or urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
+        raise ValueError("Posting has no usable HTTPS application link")
+    parser = PlainText()
+    parser.feed(unescape(description or ""))
+    date = None
+    if published:
+        try:
+            date = datetime.fromisoformat(published)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return Job(company, title, location or "Unknown", " ".join(parser.parts), url, date, remote)
+
+
+def fetch_board_json(url):
+    request = Request(url, headers={"User-Agent": "PersonalJobSearch/1.0", "Accept": "application/json"})
+    with urlopen(request, timeout=20) as response:
+        return json.load(response)
+
+
+def smartrecruiters_jobs(url, company, earliest):
+    jobs, skipped, offset = [], 0, 0
+    while True:
+        page = fetch_board_json(f"{url}?country=in&limit=100&offset={offset}")
+        rows = page["content"]
+        for row in rows:
+            title, geo = row["name"], row["location"]
+            if not re.search(ROLE, title, re.I) or re.search(SENIOR, title, re.I):
+                continue
+            if geo.get("remote") is not True and not re.search(OFFICE_CITIES, geo.get("city") or "", re.I):
+                continue
+            try:
+                published = row.get("releasedDate")
+                if published and datetime.fromisoformat(published) < earliest:
+                    continue
+                detail = fetch_board_json(f"{url}/{row['id']}")
+                jobs.append(normalize("smartrecruiters", company, row | detail))
+            except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                skipped += 1
+        offset += len(rows)
+        if not rows or offset >= page["totalFound"]:
+            return jobs, skipped
+
+
+def collect(board, earliest):
+    source, slug, company = board
+    if source == "weekday":
+        from weekday_jobs import search
+        return search(ROOT / "data", normalize)
+    url = ENDPOINTS[source].format(slug)
+    if source == "smartrecruiters":
+        return smartrecruiters_jobs(url, company, earliest)
+    payload = fetch_board_json(url)
+    rows = payload if source == "lever" else payload["jobs"]
+    jobs = []
+    skipped = 0
+    for row in rows:
+        if source == "ashby" and row.get("isListed") is False:
+            continue
+        try:
+            jobs.append(normalize(source, company, row))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            skipped += 1
+    return jobs, skipped
+
+
+def canonical_url(url):
+    parts = urlsplit(url)
+    query = [(key, value) for key, value in parse_qsl(parts.query)
+             if not key.startswith("utm_") and key not in {"gh_src", "lever-source"}]
+    return urlunsplit((parts.scheme, parts.netloc.lower(), parts.path.rstrip("/"),
+                       urlencode(sorted(query)), ""))
+
+
+def unavailable_urls(data):
+    path = data / "unavailable_urls.json"
+    return {canonical_url(url) for url in json.loads(path.read_text())} if path.exists() else set()
+
+
+def applied_urls(data):
+    path = data / "applied_urls.json"
+    return set(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else set()
+
+
+def rank(job, profile, now, max_age):
+    from availability import direct_destination
+    if not direct_destination(job.url, job.url):
+        return None
+    if re.search(r"\bhevo\b", job.company, re.I):
+        return None
+    if not re.search(ROLE, job.title, re.I) or re.search(SENIOR, job.title, re.I):
+        return None
+    if re.search(r"\b(?:intern|internship)\b", job.title, re.I):
+        return None
+    location = job.location
+    office_required = re.search(r"\b(?:hybrid|on.site|in.office)\b", location, re.I)
+    remote = not office_required and (job.remote or bool(re.search(r"\bremote\b", location, re.I)))
+    india = bool(re.search(INDIA, location, re.I))
+    global_remote = bool(re.search(r"\b(?:worldwide|global|anywhere)\b", location, re.I))
+    regional_remote = bool(re.search(r"\b(?:apac|asia.pacific|asia)\b", location, re.I))
+    if not remote and re.search(OFFICE_CITIES, location, re.I):
+        location_score = 10
+        eligibility = "Bengaluru or Hyderabad listed. Confirm office and work authorization requirements."
+    elif remote and india:
+        location_score = 10
+        eligibility = "Remote with India location listed. Confirm work authorization requirements."
+    elif remote and (global_remote or regional_remote or re.fullmatch(r"remote|unknown", location.strip(), re.I)):
+        location_score = 6
+        eligibility = "Remote. Confirm that the employer can hire in India."
+    else:
+        return None
+    requirements = re.split(r"\b(?:nice to have|preferred qualifications|bonus points)\b", job.description, maxsplit=1, flags=re.I)[0]
+    years = [low for low, _, _ in experience_limits(requirements)]
+    if not experience_fits(job.title + " " + job.description, profile):
+        return None
+    early_career = bool(years or re.search(r"\b(?:junior|associate|graduate|entry.level|(?:engineer|sde)\s*(?:-\s*)?(?:i|1))\b", job.title, re.I))
+    if not early_career and not re.search(r"freshers?|new grad|entry.level", requirements, re.I):
+        return None
+    age = (now - job.published).total_seconds() / 86400 if job.published else None
+    if age is not None and age > max_age:
+        return None
+    content = f"{job.title} {job.description}"
+    matched = [skill for skill in profile["skills"]
+               if re.search(r"(?<!\w)" + re.escape(skill) + r"(?!\w)", content, re.I)]
+    if "Spring Boot" in matched and "Spring" in matched:
+        matched.remove("Spring")
+    if "GCP" in matched and "Google Cloud" in matched:
+        matched.remove("Google Cloud")
+    if not matched:
+        return None
+    score = (
+        min(35, len(matched) * 7) + (25 if early_career else 12)
+        + 20 + location_score + (5 if re.search(r"bachelor|computer science", requirements, re.I) else 0)
+        + (5 if age is not None and age <= 3 else 2 if age is not None else 0)
+    )
+    if years:
+        experience = f"Detected experience minimum: {max(years):g} year(s). Check the posting."
+    elif early_career:
+        experience = "Early-career title. Experience requirement unclear."
+    else:
+        experience = "Experience requirement unclear."
+    return score, matched, eligibility, experience
+
+
+def published_within_day(job, now):
+    return job.published is not None and 0 <= (now - job.published).total_seconds() <= 86_400
+
+
+def location_hint(job):
+    office_hint = re.search(r"(?im)\b(?:office location|work location|job location|office address|location)\s*:\s*([^.;\n|]{2,100})", job.description)
+    return office_hint[1].strip() if office_hint else ""
+
+
+def report(path, matches, failures, count, total_boards, successful_boards, now, today_only, new_urls):
+    messages = "".join(f"<li>{escape(error)}</li>" for error in failures)
+    fresh_count = sum(published_within_day(job, now) for job, _ in matches)
+    coverage = ("Only postings with a source publication timestamp in the last 24 hours are shown."
+                if today_only else "New matches appear first, with priority given to jobs published in the last 24 hours.")
+    target = "" if today_only else f" · {len(new_urls)} new matches (target {NEW_MATCH_TARGET})"
+    rows = []
+    for job, (score, skills, eligibility, experience) in matches:
+        date = job.published.strftime("%Y-%m-%d %H:%M %Z") if job.published else "Unknown"
+        if published_within_day(job, now):
+            date += " (last 24 hours)"
+        new_label = " <small>New match</small>" if canonical_url(job.url) in new_urls else ""
+        cells = [str(score), job.company, job.location, date, ", ".join(skills), f"{eligibility} {experience}"]
+        hint = escape(location_hint(job))
+        rows.append(
+            f'<tr><th scope="row"><a href="{escape(job.url)}"><span data-area="{hint}">{escape(job.title)}</span></a>{new_label}</th>'
+            + "".join(f"<td>{escape(cell)}</td>" for cell in cells) + "</tr>"
+        )
+    result = "".join(rows)
+    if not rows:
+        result = '<tr><td colspan="7">No postings met the shortlist criteria on the boards reached.</td></tr>'
+    html = f"""<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Job shortlist</title>
+<style>body{{font:16px system-ui;margin:2rem;color:#192333}} table{{border-collapse:collapse;width:100%}}
+th,td{{text-align:left;padding:.7rem;vertical-align:top;border-bottom:1px solid #ddd}}
+thead{{background:#edf1f6}} .table{{overflow-x:auto}}</style>
+<main><h1>Job shortlist</h1>
+<p>{now:%Y-%m-%d %H:%M UTC} · {successful_boards}/{total_boards} boards reached · {count} postings collected · {len(matches)} matches shown · {fresh_count} published in the last 24 hours{target}</p>
+<p>{coverage} Open the original posting to verify eligibility before applying.</p>
+{f"<h2>Collection issues</h2><ul>{messages}</ul>" if messages else ""}
+<div class="table"><table><thead><tr><th>Job</th><th>Score</th><th>Company</th><th>Location</th>
+<th>Published</th><th>Matched skills</th><th>Eligibility and experience</th></tr></thead>
+<tbody>{result}</tbody></table></div></main></html>"""
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                suffix=".tmp", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(html)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_shortlist(path, matches, failures, counts, now, today_only, use_score_fallback):
+    if today_only:
+        report(path, matches[:15], failures, *counts, now, True, set())
+        return matches[:15], 0
+
+    with closing(sqlite3.connect(path.parent / "shortlist_history.sqlite3", timeout=15)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS shown (url TEXT PRIMARY KEY)")
+        seen = {url for (url,) in db.execute("SELECT url FROM shown")}
+        if path.exists():
+            previous_links = re.findall(r'<a href="(https://[^"]+)">', path.read_text(encoding="utf-8"))
+            seen.update(canonical_url(unescape(url)) for url in previous_links)
+        saved = path.parent / "saved_openings.json"
+        if saved.exists():
+            seen.update(canonical_url(job["url"]) for job in json.loads(saved.read_text(encoding="utf-8")))
+        if use_score_fallback:
+            preferred = [entry for entry in matches if entry[1][0] >= 65]
+            new_preferred = sum(canonical_url(job.url) not in seen for job, _ in preferred)
+            if new_preferred >= NEW_MATCH_TARGET:
+                matches = preferred
+        matches.sort(key=lambda entry: (
+            canonical_url(entry[0].url) in seen, use_score_fallback and entry[1][0] < 65,
+        ))
+        shortlist = matches[:20]
+        urls = {canonical_url(job.url) for job, _ in shortlist}
+        new_urls = urls - seen
+        report(path, shortlist, failures, *counts, now, False, new_urls)
+        db.executemany("INSERT OR IGNORE INTO shown VALUES (?)", ((url,) for url in seen | urls))
+    return shortlist, len(new_urls)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--min-score", type=int, choices=range(101), metavar="0–100",
+                        help="Override the minimum relevance score")
+    parser.add_argument("--max-age", type=int, default=30, metavar="DAYS")
+    parser.add_argument("--today-only", action="store_true", help="Require a source publication timestamp in the last 24 hours")
+    parser.add_argument("--area-scan", action="store_true", help="Export all eligible map candidates without updating shortlist history")
+    args = parser.parse_args()
+    if args.max_age < 0:
+        parser.error("--max-age must be nonnegative")
+    minimum_score = args.min_score
+    if minimum_score is None:
+        minimum_score = 65 if args.today_only else 60
+
+    data = ROOT / "data"
+    profile = json.loads((data / "profile.json").read_text(encoding="utf-8-sig"))
+    boards = json.loads((ROOT / "boards.json").read_text(encoding="utf-8"))
+    now = datetime.now(timezone.utc)
+    failures, jobs = [], []
+    successful_boards = 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        earliest = now - timedelta(days=min(args.max_age, 1) if args.today_only else args.max_age)
+        futures = [(board, pool.submit(collect, board, earliest)) for board in boards]
+        for (_, _, company), future in futures:
+            try:
+                collected, skipped = future.result()
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                failures.append(f"{company}: {error}")
+                continue
+            successful_boards += 1
+            jobs.extend(collected)
+            if skipped:
+                failures.append(f"{company}: skipped {skipped} unavailable or malformed records")
+
+    matches = []
+    for job in jobs:
+        if args.today_only and not published_within_day(job, now):
+            continue
+        result = rank(job, profile, now, args.max_age)
+        if result and result[0] >= minimum_score:
+            matches.append((job, result))
+    matches.sort(key=lambda entry: (
+        published_within_day(entry[0], now),
+        entry[0].published is not None and (now - entry[0].published).total_seconds() <= 7 * 86_400,
+        entry[1][0],
+        entry[0].published or datetime.min.replace(tzinfo=timezone.utc),
+    ), reverse=True)
+    shortlist, urls, identities = [], applied_urls(data) | unavailable_urls(data), set()
+    saved = data / "saved_openings.json"
+    area_cards = []
+    if saved.exists():
+        from availability import check_saved, current_forms
+        cards = json.loads(saved.read_text(encoding="utf-8"))
+        if args.area_scan:
+            from availability import verify
+            candidates = [c for c in cards if canonical_url(c["url"]) not in urls
+                          and not re.search(r"\bhevo\b", c["company"], re.I)
+                          and experience_fits(c["title"] + " " + c["details"], profile)]
+            with ThreadPoolExecutor(4) as pool:
+                for c, ok in zip(candidates, pool.map(verify, candidates)):
+                    if ok:
+                        area_cards.append(dict(company=c["company"], role=c["title"], location=c["location"],
+                                               info=c["location"] + " · " + c["details"], url=c["url"]))
+                        urls.add(canonical_url(c["url"]))
+        elif not args.today_only:
+            check_saved(data, [c for c in cards if canonical_url(c["url"]) not in urls
+                        and experience_fits(c["title"] + " " + c["details"], profile)])
+        if not args.area_scan:
+            urls.update(canonical_url(url) for url in current_forms(data))
+    for job, result in matches:
+        url = canonical_url(job.url)
+        identity = tuple(" ".join(value.casefold().split()) for value in (job.company, job.title, job.location))
+        if url in urls or identity in identities:
+            continue
+        urls.add(url)
+        identities.add(identity)
+        shortlist.append((job, result))
+    if shortlist:
+        from availability import verify
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            checks = pool.map(verify, ({"title": job.title, "url": job.url} for job, _ in shortlist))
+            verified = [entry for entry, ok in zip(shortlist, checks) if ok]
+        print(f"Application forms verified: {len(verified)}/{len(shortlist)}")
+        shortlist = verified
+    if args.area_scan:
+        if not successful_boards:
+            return 1
+        for job, (_, skills, eligibility, experience) in shortlist:
+            hint = location_hint(job)
+            date = job.published.strftime("%d %b %Y") if job.published else "Date unknown"
+            area_cards.append(dict(company=job.company, role=job.title, location=job.location,
+                hint=hint, url=job.url, remote=eligibility.startswith("Remote"),
+                info=" · ".join([job.location, date, ", ".join(skills), experience])))
+        with NamedTemporaryFile("w", dir=data, delete=False) as tmp:
+            json.dump(dict(jobs=area_cards, reached=successful_boards, total=len(boards),
+                           scanned=len(jobs), time=datetime.now(timezone.utc).isoformat()), tmp)
+        Path(tmp.name).replace(data / "area_scan.json")
+        print(f"Area search: {successful_boards}/{len(boards)} boards, {len(jobs)} postings, {len(area_cards)} verified candidates")
+        return 0
+    path = data / ("shortlist-24h.html" if args.today_only else "shortlist.html")
+    if not successful_boards and path.exists():
+        print("No boards reached. Kept the previous shortlist.")
+        for failure in failures:
+            print(failure)
+        return 1
+    shortlist, new_count = write_shortlist(
+        path, shortlist, failures, (len(jobs), len(boards), successful_boards), now,
+        args.today_only, args.min_score is None,
+    )
+    fresh_count = sum(published_within_day(job, now) for job, _ in shortlist)
+    print(f"{successful_boards}/{len(boards)} boards reached. {len(jobs)} postings collected. "
+          f"{len(shortlist)} matches shown, including {fresh_count} published in the last 24 hours.")
+    if not args.today_only:
+        print(f"{new_count} new matches (target {NEW_MATCH_TARGET}).")
+    print(path)
+    for failure in failures:
+        print(failure)
+    return 0 if successful_boards else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

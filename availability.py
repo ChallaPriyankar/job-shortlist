@@ -1,0 +1,112 @@
+"""Fail closed for saved listings and aggregator pages without an application form."""
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from html import unescape
+from http.client import HTTPException
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+
+def visible(html):
+    html = re.sub(r"<(script|style|noscript)\b.*?</\1>", " ", html, flags=re.I|re.S)
+    return " ".join(unescape(re.sub("<[^>]+>", " ", html)).split())
+
+
+def closed(html):
+    text = visible(html)
+    if re.search(r"\b(?:no longer (?:accepting|available|open)|(?:listing|job|role|position|vacancy|applications?) (?:is |has |are |have |been )*(?:closed|expired|filled|unavailable)|not accepting applications|application deadline (?:has )?passed)\b", text, re.I):
+        return True
+    for date in re.findall(r'"validThrough"\s*:\s*"([^"]+)"', html):
+        try:
+            deadline = datetime.fromisoformat(date)
+            if len(date) == 10:
+                deadline = deadline.replace(hour=23, minute=59, second=59)
+            if deadline.astimezone(timezone.utc) <= datetime.now(timezone.utc):
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def direct_destination(original, final):
+    source, dest = urlsplit(original), urlsplit(final)
+    host = (dest.hostname or "").lower().rstrip(".")
+    if dest.scheme != "https" or not host or host == "linkedin.com" or host.endswith(".linkedin.com"):
+        return False
+    if source.hostname == "jobs.weekday.works" and host != source.hostname:
+        return False
+    if dest.path.rstrip("/").lower() in ("", "/jobs", "/careers", "/search", "/jobs/search"):
+        return (source.hostname, source.path.rstrip("/"), source.query) == (host, dest.path.rstrip("/"), dest.query)
+    return True
+
+
+def has_application(html):
+    if closed(html):
+        return False
+    for form in re.findall(r"<form\b.*?</form>", html, re.S | re.I):
+        if re.search(r"""\b(?:form)?action\s*=\s*["']?(?:https?:)?//(?:[a-z0-9-]+\.)*linkedin\.com(?:/|["'])""", form, re.I):
+            continue
+        if (re.search(r"<input\b", form, re.I)
+                and re.search(r"(?:submit|send) (?:your )?application", visible(form), re.I)
+                and not re.search(r"""<button\b(?:[^>"']|"[^"]*"|'[^']*')*?\sdisabled(?=[\s=>/])""", form, re.I)):
+            return True
+    return False
+
+
+VERNOSOFT = "https://www.vernosoft.com/careers"
+
+
+def vernosoft_form(title):
+    import subprocess
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+        try:
+            result = subprocess.run([
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                "--headless=new", "--no-first-run", "--disable-sync", "--disable-extensions",
+                "--user-data-dir=" + profile, "--virtual-time-budget=9000", "--dump-dom", VERNOSOFT
+            ], capture_output=True, timeout=22, creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.SubprocessError:
+            return False
+    html = result.stdout.decode("utf8", errors="replace")
+    role = re.escape(title)
+    return (not closed(html) and bool(re.search("0-2 Years Experience " + role + ".{0,400}Gurgaon/Remote", visible(html)))
+            and any(has_application(form) and re.search(r"<option[^>]*>" + role + "</option>", form)
+                    and 'type="file"' in form and 'type="submit"' in form
+                    for form in re.findall(r"<form\b.*?</form>", html, re.S | re.I)))
+
+
+def verify(card):
+    try:
+        req = Request(card["url"], headers={"User-Agent": "PersonalJobSearch/1.0"})
+        with urlopen(req, timeout=8) as response:
+            if not direct_destination(card["url"], response.geturl()):
+                return False
+            html = response.read().decode("utf8", errors="replace")
+        if card["url"] == VERNOSOFT:
+            return vernosoft_form(card["title"])
+        words = re.findall(r"[a-z0-9]+", card["title"].casefold())
+        text = visible(html).casefold()
+        return all(w in text for w in words) and has_application(html)
+    except (HTTPException, OSError, ValueError):
+        return False
+
+
+def check_saved(data, cards):
+    with ThreadPoolExecutor(4) as pool:
+        passed = [card["url"] for card, ok in zip(cards, pool.map(verify, cards)) if ok]
+    with NamedTemporaryFile("w", dir=data, delete=False) as tmp:
+        json.dump(passed, tmp)
+    Path(tmp.name).replace(data / "verified_saved.json")
+    print(f"Saved application forms verified: {len(passed)}/{len(cards)}")
+
+
+def current_forms(data):
+    path = data / "verified_saved.json"
+    if path.exists() and datetime.now().timestamp() - path.stat().st_mtime < 86400:
+        return set(json.loads(path.read_text()))
+    return set()

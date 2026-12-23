@@ -1,0 +1,44 @@
+# Local search state and private notes
+/data/
+/PROJECT_GUIDE.md
+/MAWA_PROJECT_PLAN.md
+profile.json
+*resume*.pdf
+*resume*.docx
+shortlist*.html
+*.sqlite*
+*.db
+*.db-*
+*.log
+*.tmp
+*.bak
+
+# Credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+credentials*.json
+secrets*.json
+
+# Python and local tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+node_modules/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

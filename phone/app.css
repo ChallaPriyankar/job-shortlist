@@ -1,0 +1,25 @@
+body { margin: 0; background: #eef3f3; color: #182e36; }
+main { max-width: 75rem; margin: auto; padding: 1.3rem; }
+h1 { margin-top: 0; font-size: clamp(2rem, 7vw, 3.25rem); letter-spacing: -.04em; }
+.actions { display: flex; align-items: center; gap: .85rem; flex-wrap: wrap; }
+button { min-height: 44px; font: inherit; font-weight: 650; color: white; background: #176156;
+  border: 0; border-radius: .55rem; padding: .55rem 1rem; cursor: pointer; }
+button:disabled { opacity: .65; cursor: wait; }
+a { color: #08594f; }
+.saved-openings ul { list-style: none; padding: 0; display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: .8rem; }
+.saved-openings li { background: white; border-radius: .65rem; padding: .9rem; }
+.saved-openings h3, .saved-openings p { margin: 0 0 .4rem; }
+.saved-openings a { display: inline-flex; min-height: 44px; align-items: center; font-weight: 650; }
+table { background: white; }
+@media (max-width: 720px) {
+  table, tbody, tr, th, td { display: block; }
+  thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  table { background: transparent; }
+  tbody tr { background: white; margin-bottom: .8rem; border-radius: .65rem; padding: .65rem .85rem; }
+  tbody th, tbody td { border: 0; padding: .25rem 0; overflow-wrap: anywhere; }
+  tbody th { font-size: 1.16rem; }
+  td:nth-child(2)::before { content: "Match score · "; font-weight: 600; }
+  td:nth-child(5)::before { content: "Published · "; font-weight: 600; }
+  td:nth-child(6)::before { content: "Skills · "; font-weight: 600; }
+}
