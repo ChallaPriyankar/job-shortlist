@@ -1,0 +1,55 @@
+from datetime import datetime, timedelta, timezone
+from unittest import TestCase
+from unittest.mock import patch
+
+from availability import verify
+from job_search import Job, rank
+
+
+class DetectionTests(TestCase):
+    def match(self, title="Software Engineer", location="Bengaluru",
+              details="Python, SQL. 1-2 years of experience.", days=1):
+        now = datetime.now(timezone.utc)
+        job = Job("Example", title, location, details, "https://example.org/job/1",
+                  now - timedelta(days=days), False)
+        return rank(job, {"professional_years": 1, "max_years": 2,
+                          "skills": ["Python", "SQL"]}, now, 30)
+
+    def test_remote_and_cohort(self):
+        result = self.match("Graduate Software Engineer", "Home based - Worldwide",
+                            "2026 and 2027 Graduate Software Engineers. Python, SQL.")
+        self.assertIn("can hire in India", result[2])
+        self.assertIn("2026 and 2027", result[2])
+        for location in ("Home based - UK", "Remote, United States", "Hybrid, Pune"):
+            self.assertIsNone(self.match(location=location))
+
+    def test_equivalent_titles(self):
+        for title in ("SWE I", "Software-Engineer (Early Careers)", "Junior AI/ML Engineer"):
+            self.assertIsNotNone(self.match(title, details="Python, SQL"))
+        for title in ("Senior SWE", "SWE Intern", "Sales Associate"):
+            self.assertIsNone(self.match(title))
+        self.assertIsNone(self.match("Software Engineer (Early Careers)", days=31))
+        self.assertIsNone(self.match(details="Python, SQL"))
+
+    def test_required_and_preferred(self):
+        base = "Python, SQL. Required experience: 1 year. Preferred qualifications: 3 years of experience."
+        self.assertIsNotNone(self.match(details=base))
+        for extra in (" Minimum requirements: 2+ years.", " Must have 3 years of experience.",
+                      " Required experience: 2 years."):
+            self.assertIsNone(self.match(details=base + extra))
+        self.assertIsNone(self.match(details="Python. Preferred qualifications are a bonus. Minimum requirements: 8+ years."))
+        self.assertIsNone(self.match(details="Python. 1-3 years of experience."))
+
+    @patch("availability.rendered_form", return_value=True)
+    @patch("availability.urlopen")
+    def test_browser_only_for_unrendered_forms(self, fetch, render):
+        card = {"title": "Full Stack Developer", "url": "https://apply.workable.com/j/demo/apply"}
+        page = fetch.return_value.__enter__.return_value
+        page.geturl.return_value = "https://careers.example.org/j/demo/apply"
+        page.read.return_value = b"<html>Loading</html>"
+        self.assertTrue(verify(card))
+        render.assert_called_once_with(page.geturl.return_value, ["full", "stack", "developer"])
+        for html in (b"Job is closed", b"<form><input><button disabled>Submit application</button></form>"):
+            page.read.return_value = html
+            self.assertFalse(verify(card))
+        self.assertEqual(render.call_count, 1)

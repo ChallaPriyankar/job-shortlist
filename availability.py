@@ -80,18 +80,48 @@ def vernosoft_form(title):
                     for form in re.findall(r"<form\b.*?</form>", html, re.S | re.I)))
 
 
+def rendered_form(url, words):
+    import shutil
+    import subprocess
+    from tempfile import TemporaryDirectory
+
+    chrome = shutil.which("google-chrome") or shutil.which("chromium") or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+    if not Path(chrome).is_file():
+        return False
+    with TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+        try:
+            result = subprocess.run([
+                chrome, "--headless=new", "--no-first-run", "--disable-sync", "--disable-extensions",
+                "--user-data-dir=" + profile, "--virtual-time-budget=9000", "--dump-dom", url
+            ], capture_output=True, timeout=23, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError):
+            return False
+    html = result.stdout.decode("utf8", errors="replace")
+    text = visible(html).casefold()
+    return result.returncode == 0 and all(w in text for w in words) and has_application(html)
+
+
 def verify(card):
     try:
         req = Request(card["url"], headers={"User-Agent": "PersonalJobSearch/1.0"})
         with urlopen(req, timeout=8) as response:
-            if not direct_destination(card["url"], response.geturl()):
+            final = response.geturl()
+            if not direct_destination(card["url"], final):
                 return False
             html = response.read().decode("utf8", errors="replace")
         if card["url"] == VERNOSOFT:
             return vernosoft_form(card["title"])
         words = re.findall(r"[a-z0-9]+", card["title"].casefold())
         text = visible(html).casefold()
-        return all(w in text for w in words) and has_application(html)
+        if not words or closed(html):
+            return False
+        if all(w in text for w in words) and has_application(html):
+            return True
+        host = urlsplit(card["url"]).hostname
+        if host in ("apply.workable.com", "job-boards.greenhouse.io", "boards.greenhouse.io",
+                    "jobs.ashbyhq.com", "jobs.smartrecruiters.com") and not re.search(r"<form\b", html, re.I):
+            return rendered_form(final, words)
+        return False
     except (HTTPException, OSError, ValueError):
         return False
 

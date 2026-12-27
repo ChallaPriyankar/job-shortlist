@@ -11,6 +11,9 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import time
+from threading import Lock
+from urllib.error import HTTPError
 from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -19,6 +22,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent
 NEW_MATCH_TARGET = 10
 ENDPOINTS = {
+    "workable": "https://apply.workable.com/api/v1/widget/accounts/{}?details=true",
+    "breezy": "https://{}.breezy.hr/json",
     "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{}/jobs?content=true",
     "lever": "https://api.lever.co/v0/postings/{}?mode=json",
     "ashby": "https://api.ashbyhq.com/posting-api/job-board/{}",
@@ -26,7 +31,7 @@ ENDPOINTS = {
 }
 INDIA = r"\b(?:india|bengaluru|bangalore|hyderabad|pune|mumbai|chennai|gurugram|gurgaon|noida|delhi|kolkata|kochi|ahmedabad)\b"
 OFFICE_CITIES = r"\b(?:bengaluru|bangalore|hyderabad)\b"
-ROLE = r"\b(?:software (?:development )?(?:engineer|developer)|sde|backend|back.end|full.stack|java developer|python developer|(?:machine learning|ml|ai|genai|applied ai|nlp|data) (?:engineer|developer)|computer vision engineer)\b"
+ROLE = r"\b(?:software[- ](?:development[- ])?(?:engineer|developer)|sde|swe|ai/ml engineer|backend|back.end|full.stack|java developer|python developer|(?:machine learning|ml|ai|genai|applied ai|nlp|data) (?:engineer|developer)|computer vision engineer)\b"
 SENIOR = r"\b(?:senior|sr\.?|staff|principal|lead|manager|director|architect|iii|iv|(?:engineer|sde)\s*[- ]?[34])\b"
 YEARS = re.compile(
     r"\b(\d{1,2}(?:\.\d+)?)\s*(\+)?(?:\s*(?:years?|yrs?)?\s*(?:[-–—]|to)\s*(\d{1,2}(?:\.\d+)?)\s*(\+)?)?"
@@ -48,10 +53,31 @@ def experience_limits(text):
         yield float(low), max(float(low), float(high or low)), bool(plus or high_plus)
 
 
+def required_text(text):
+    # Only skip explicitly marked optional sections. Resume at mandatory headings,
+    # including headings after HTML has been flattened into a single line.
+    optional = r"\b(?:nice[- ]to[- ]have|preferred qualifications|bonus points)\b"
+    mandatory = (r"\b(?:minimum (?:qualifications|requirements)|required (?:qualifications|skills|experience)"
+                 r"|must[- ]haves?|basic qualifications|what you need|requirements(?=\s*:)|mandatory)\b")
+    parts = re.split(f"({optional}|{mandatory})", text, flags=re.I)
+    keep = [parts[0]]
+    for heading, body in zip(parts[1::2], parts[2::2]):
+        if re.fullmatch(optional, heading, re.I):
+            # A sentence mentioning preferences is not a section heading.
+            if re.match(r"\s+(?:are|is|will|would)\b", body, re.I):
+                keep.append(body)
+                continue
+            hard = re.search(r"\b(?:required|must have|at least|minimum|mandatory)\b", body, re.I)
+            if not hard:
+                continue
+        keep.append(heading + body)
+    return " ".join(keep)
+
+
 def experience_fits(text, profile):
     actual = profile.get("professional_years", 1)
     cap = profile["max_years"]
-    for low, high, _ in experience_limits(text):
+    for low, high, _ in experience_limits(required_text(text)):
         if low > actual or high > cap:
             return False
     return True
@@ -78,7 +104,23 @@ class Job:
 
 
 def normalize(source, company, row):
-    if source == "greenhouse":
+    if source == "workable":
+        title, url = row["title"], row["application_url"]
+        places = [place for place in row.get("locations") or [] if not place.get("hidden")]
+        if not row.get("locations"):
+            places = [row]
+        location = "; ".join(", ".join(filter(None, (place.get("city"), place.get("country"))))
+                             for place in places)
+        description = row["description"]
+        published = row.get("published_on")
+        remote = row.get("telecommuting") is True
+    elif source == "breezy":
+        title, url = row["name"], row["url"].rstrip("/") + "/apply"
+        geo = row["location"]
+        location = ", ".join(filter(None, (geo.get("city"), (geo.get("country") or {}).get("name"))))
+        remote = geo.get("is_remote") is True
+        description, published = row["description"], row.get("published_date")
+    elif source == "greenhouse":
         title = row["title"]
         location = (row.get("location") or {}).get("name")
         description, url = row.get("content"), row.get("absolute_url")
@@ -133,6 +175,32 @@ def fetch_board_json(url):
         return json.load(response)
 
 
+_workable_lock = Lock()
+_workable_next = 0.0
+
+
+def workable_feed(url):
+    global _workable_next
+    with _workable_lock:
+        for attempt in range(2):
+            wait = _workable_next - time.monotonic()
+            if wait > 20:
+                raise OSError("Workable rate limit active. Try again later.")
+            if wait > 0:
+                time.sleep(wait)
+            _workable_next = time.monotonic() + 3
+            try:
+                return fetch_board_json(url)
+            except HTTPError as error:
+                if error.code != 429:
+                    raise
+                retry = error.headers.get("Retry-After", "")
+                delay = int(retry) if retry.isdigit() else 60
+                _workable_next = time.monotonic() + max(10, delay)
+                if attempt or delay > 20:
+                    raise OSError("Workable temporarily rate-limited this feed. Results incomplete.") from error
+
+
 def smartrecruiters_jobs(url, company, earliest):
     jobs, skipped, offset = [], 0, 0
     while True:
@@ -165,14 +233,29 @@ def collect(board, earliest):
     url = ENDPOINTS[source].format(slug)
     if source == "smartrecruiters":
         return smartrecruiters_jobs(url, company, earliest)
-    payload = fetch_board_json(url)
-    rows = payload if source == "lever" else payload["jobs"]
+    payload = workable_feed(url) if source == "workable" else fetch_board_json(url)
+    rows = payload if source in ("lever", "breezy") else payload["jobs"]
     jobs = []
     skipped = 0
     for row in rows:
         if source == "ashby" and row.get("isListed") is False:
             continue
         try:
+            if source == "breezy":
+                if not re.search(ROLE, row["name"], re.I) or re.search(SENIOR, row["name"], re.I):
+                    continue
+                if not row["url"].startswith(f"https://{slug}.breezy.hr/p/"):
+                    raise ValueError("Unexpected posting URL")
+                with urlopen(row["url"], timeout=12) as response:
+                    html = response.read().decode("utf-8")
+                blocks = re.findall(r'<script[^>]*ld[+]json[^>]*>(.*?)</script>', html, re.S | re.I)
+                for block in blocks:
+                    posting = json.loads(block)
+                    if isinstance(posting, dict) and posting.get("@type") == "JobPosting":
+                        row = dict(row, description=posting["description"])
+                        break
+            if source in ("workable", "breezy") and not row.get("description"):
+                raise ValueError("Missing posting details")
             jobs.append(normalize(source, company, row))
         except (KeyError, TypeError, ValueError, AttributeError):
             skipped += 1
@@ -209,7 +292,7 @@ def rank(job, profile, now, max_age):
         return None
     location = job.location
     office_required = re.search(r"\b(?:hybrid|on.site|in.office)\b", location, re.I)
-    remote = not office_required and (job.remote or bool(re.search(r"\bremote\b", location, re.I)))
+    remote = not office_required and (job.remote or bool(re.search(r"\b(?:remote|home[- ]based|work from home)\b", location, re.I)))
     india = bool(re.search(INDIA, location, re.I))
     global_remote = bool(re.search(r"\b(?:worldwide|global|anywhere)\b", location, re.I))
     regional_remote = bool(re.search(r"\b(?:apac|asia.pacific|asia)\b", location, re.I))
@@ -219,17 +302,17 @@ def rank(job, profile, now, max_age):
     elif remote and india:
         location_score = 10
         eligibility = "Remote with India location listed. Confirm work authorization requirements."
-    elif remote and (global_remote or regional_remote or re.fullmatch(r"remote|unknown", location.strip(), re.I)):
+    elif remote and (global_remote or regional_remote or re.fullmatch(r"remote|home[- ]based|work from home|unknown", location.strip(), re.I)):
         location_score = 6
         eligibility = "Remote. Confirm that the employer can hire in India."
     else:
         return None
-    requirements = re.split(r"\b(?:nice to have|preferred qualifications|bonus points)\b", job.description, maxsplit=1, flags=re.I)[0]
+    requirements = required_text(job.description)
     years = [low for low, _, _ in experience_limits(requirements)]
     if not experience_fits(job.title + " " + job.description, profile):
         return None
-    early_career = bool(years or re.search(r"\b(?:junior|associate|graduate|entry.level|(?:engineer|sde)\s*(?:-\s*)?(?:i|1))\b", job.title, re.I))
-    if not early_career and not re.search(r"freshers?|new grad|entry.level", requirements, re.I):
+    early_career = bool(years or re.search(r"\b(?:junior|associate|graduate|entry.level|early[- ]careers?|(?:engineer|sde|swe)\s*(?:-\s*)?(?:i|1))\b", job.title, re.I))
+    if not early_career and not re.search(r"freshers?|new grad|entry.level|early[- ]careers? (?:role|position|opportunity)", requirements, re.I):
         return None
     age = (now - job.published).total_seconds() / 86400 if job.published else None
     if age is not None and age > max_age:
@@ -254,6 +337,9 @@ def rank(job, profile, now, max_age):
         experience = "Early-career title. Experience requirement unclear."
     else:
         experience = "Experience requirement unclear."
+    cohort = re.search(r"\b20\d{2}(?:\s*(?:and|or|/|,)\s*20\d{2})?\s+graduates?\b", job.description, re.I)
+    if cohort:
+        eligibility += f" Confirm graduation requirement ({cohort[0]})."
     return score, matched, eligibility, experience
 
 
@@ -272,7 +358,7 @@ def report(path, matches, failures, count, total_boards, successful_boards, now,
     coverage = ("Only postings with a source publication timestamp in the last 24 hours are shown."
                 if today_only else "New matches appear first, with priority given to jobs published in the last 24 hours.")
     target = "" if today_only else f" · {len(new_urls)} new matches (target {NEW_MATCH_TARGET})"
-    rows = []
+    rows, review = [], []
     for job, (score, skills, eligibility, experience) in matches:
         date = job.published.strftime("%Y-%m-%d %H:%M %Z") if job.published else "Unknown"
         if published_within_day(job, now):
@@ -280,12 +366,15 @@ def report(path, matches, failures, count, total_boards, successful_boards, now,
         new_label = " <small>New match</small>" if canonical_url(job.url) in new_urls else ""
         cells = [str(score), job.company, job.location, date, ", ".join(skills), f"{eligibility} {experience}"]
         hint = escape(location_hint(job))
-        rows.append(
+        group = review if ("can hire in India" in eligibility or "Confirm graduation" in eligibility) else rows
+        group.append(
             f'<tr><th scope="row"><a href="{escape(job.url)}"><span data-area="{hint}">{escape(job.title)}</span></a>{new_label}</th>'
             + "".join(f"<td>{escape(cell)}</td>" for cell in cells) + "</tr>"
         )
     result = "".join(rows)
-    if not rows:
+    if review:
+        result += f'<tr><th colspan="7">Manual review ({len(review)}) · Confirm eligibility before applying</th></tr>' + "".join(review)
+    if not rows and not review:
         result = '<tr><td colspan="7">No postings met the shortlist criteria on the boards reached.</td></tr>'
     html = f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -294,7 +383,7 @@ def report(path, matches, failures, count, total_boards, successful_boards, now,
 th,td{{text-align:left;padding:.7rem;vertical-align:top;border-bottom:1px solid #ddd}}
 thead{{background:#edf1f6}} .table{{overflow-x:auto}}</style>
 <main><h1>Job shortlist</h1>
-<p>{now:%Y-%m-%d %H:%M UTC} · {successful_boards}/{total_boards} boards reached · {count} postings collected · {len(matches)} matches shown · {fresh_count} published in the last 24 hours{target}</p>
+<p>{now:%Y-%m-%d %H:%M UTC} · {successful_boards}/{total_boards} boards reached · {count} postings collected · {len(matches)} matches shown ({len(review)} for review) · {fresh_count} published in the last 24 hours{target}</p>
 <p>{coverage} Open the original posting to verify eligibility before applying.</p>
 {f"<h2>Collection issues</h2><ul>{messages}</ul>" if messages else ""}
 <div class="table"><table><thead><tr><th>Job</th><th>Score</th><th>Company</th><th>Location</th>
@@ -365,7 +454,10 @@ def main():
     successful_boards = 0
     with ThreadPoolExecutor(max_workers=6) as pool:
         earliest = now - timedelta(days=min(args.max_age, 1) if args.today_only else args.max_age)
-        futures = [(board, pool.submit(collect, board, earliest)) for board in boards]
+        # Start paced requests early so other collectors can run during cooldowns.
+        order = sorted(boards, key=lambda board: board[0] != "workable")
+        pending = {tuple(board): pool.submit(collect, board, earliest) for board in order}
+        futures = [(board, pending[tuple(board)]) for board in boards]
         for (_, _, company), future in futures:
             try:
                 collected, skipped = future.result()
