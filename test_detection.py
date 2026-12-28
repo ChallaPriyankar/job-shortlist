@@ -3,10 +3,24 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from availability import verify
-from job_search import Job, rank
+from job_search import Job, rank, needs_review
 
 
 class DetectionTests(TestCase):
+    def test_manual_review_preserves_hard_limits(self):
+        now = datetime.now(timezone.utc)
+        def check(details, city="BLR"):
+            job = Job("Example", "Software Engineer", city, "Python, SQL. " + details,
+                      "https://example.org/job/1", now, False)
+            return rank(job, {"professional_years": 1, "max_years": 2,
+                              "skills": ["Python", "SQL"]}, now, 30, include_review=True)
+        self.assertTrue(needs_review(check("")))
+        self.assertFalse(needs_review(check("1-2 years of experience", "HYD")))
+        self.assertIsNone(check("2+ years of experience"))
+        self.assertIsNone(check("1-3 years of experience"))
+        self.assertIsNone(check("", "Remote - USA"))
+        self.assertIsNone(check("", "Pune"))
+
     def match(self, title="Software Engineer", location="Bengaluru",
               details="Python, SQL. 1-2 years of experience.", days=1):
         now = datetime.now(timezone.utc)

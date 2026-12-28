@@ -150,5 +150,14 @@
   ["workable", "tiger-analytics", "Tiger Analytics"],
   ["workable", "euromonitor", "Euromonitor"],
   ["workable", "rentokil-initial", "Rentokil Initial"],
-  ["breezy", "solvative", "Solvative"]
+  ["breezy", "solvative", "Solvative"],
+  ["ashby", "secfix", "Secfix"],
+  ["ashby", "firstwork", "Firstwork"],
+  ["ashby", "Certa", "Certa"],
+  ["ashby", "dehazelabs", "DeHazeLabs"],
+  ["ashby", "sardine", "Sardine"],
+  ["ashby", "smallest", "Smallest AI"],
+  ["greenhouse", "qualtrics", "Qualtrics"],
+  ["greenhouse", "anthropic", "Anthropic"],
+  ["wellfound", "india", "Wellfound"]
 ]

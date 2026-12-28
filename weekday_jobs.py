@@ -4,6 +4,8 @@ from availability import has_application, direct_destination
 from html import unescape
 from http.client import HTTPException
 import json
+import hashlib
+from local_data import read_json
 import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -70,7 +72,10 @@ def posting(html, url, normalize):
 def search(data, normalize):
     deadline = monotonic() + 65
     cache = data / "weekday_checked.json"
-    checked = json.loads(cache.read_text()) if cache.exists() else {}
+    profile = read_json(data / "profile.json", {})
+    fingerprint = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+    state = read_json(cache, {})
+    checked = state.get("checked", {}) if state.get("profile") == fingerprint else {}
     maps = [u for u, _ in entries(BASE + "sitemap.xml")
             if re.fullmatch(r"sitemaps/jobs/(?:software_engineering|data_ml_ai)-\d+\.xml", u.removeprefix(BASE)) and u.startswith(BASE)]
     groups = [[], []]
@@ -103,7 +108,10 @@ def search(data, normalize):
         if monotonic() >= deadline:
             return None, False
         try:
-            return posting(read(url), url, normalize), True
+            html = read(url)
+            if not has_application(html):
+                return None, None
+            return posting(html, url, normalize), True
         except HTTPError as exc:
             return None, exc.code in (404, 410)
         except (HTTPException, OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -115,12 +123,14 @@ def search(data, normalize):
                 checked[url] = current[url]
             if job:
                 jobs.append(job)
-            if not ok:
+            if ok is None:
+                checked.pop(url, None)
+            elif not ok:
                 errors += 1
     if urls and errors >= len(urls) and not jobs:
         raise ValueError("Weekday listing checks failed")
     with NamedTemporaryFile("w", dir=data, delete=False) as tmp:
-        json.dump({u: checked[u] for u in current if u in checked}, tmp)
+        json.dump({"profile": fingerprint, "checked": {u: checked[u] for u in current if u in checked}}, tmp)
     Path(tmp.name).replace(cache)
     print(f"Weekday: {len(current)} indexed, {len(urls)} selected, {len(jobs)} collected, {errors} failed or deferred.")
     return jobs, errors

@@ -32,7 +32,9 @@ python job_search.py
 Invoke-Item data/shortlist.html
 ```
 
-The main report shows up to 20 matches with application links, matched skills and eligibility notes. It aims for 10 new matches, preferring scores of 65 or more and allowing scores down to 60 when needed. SQLite tracks previously shortlisted links. No applications are submitted.
+The main report shows up to 20 shortlisted jobs and 20 manual review candidates. The shortlist prefers scores of 65 or more and allows scores down to 60 when needed. Review candidates may score lower and include unclear experience, graduation or remote hiring requirements. SQLite tracks previously shown links. No applications are submitted.
+
+Wellfound coverage is limited to the first public result page for four role categories across Bangalore, Hyderabad and India. The collector checks listing dates and structured experience fields before normal ranking. Public listings do not establish that an application form is accessible. These links appear only in the main report's manual review section. No Wellfound login or credentials are used.
 
 | Example command | Output |
 | --- | --- |
@@ -66,6 +68,12 @@ flowchart LR
 | `test_*.py` | Offline tests for experience filters, application checks and Weekday parsing |
 
 ## Optional local dashboard
+
+The dashboard accepts only `127.0.0.1:8512`, `localhost:8512` and the exact private Tailscale DNS name configured in `data/phone_host.json` as `{"hostname":"device.example.ts.net"}`. The environment variable `JOB_SEARCH_TAILNET_HOST` overrides that file. Other hosts receive HTTP 421. Saved openings verified over 24 hours ago carry a stale-status warning.
+
+Optional `target_titles` and `exclude_titles` in `data/profile.json` replace the respective default patterns. Each accepts a case-insensitive Python regular expression or a list of expressions. Keep these fields absent to retain the original role and seniority filters. Profile changes invalidate the Weekday cache.
+
+The report separates uncertain application forms from confirmed closures. Timeouts and missing forms appear under “Could not verify, check manually”. Closed listings and non-direct redirects are excluded. See `data/verification.log` for failed shortlist checks. A listing in a public feed alone does not confirm an accessible application form.
 
 Run `python phone_app.py` and open [Job Shortlist](http://127.0.0.1:8512/jobs/) on the same computer. Stop with Ctrl+C. The server binds to loopback and has no user authentication. Keep it private. Scheduling and phone access through a private proxy require separate setup.
 

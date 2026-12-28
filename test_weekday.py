@@ -35,3 +35,15 @@ class WeekdayTests(TestCase):
                 jobs, errors = wd.search(Path(folder), normalize)
                 self.assertEqual(errors,0)
                 self.assertEqual(jobs[0].url,wd.BASE+slug)
+
+    def test_retry_and_profile_change(self):
+        link = wd.BASE+"sitemaps/jobs/software_engineering-0.xml"
+        maps = {wd.BASE+"sitemap.xml": [(link,"")], link: [(wd.BASE+"a","2")]}
+        page = self.make_page()
+        with TemporaryDirectory() as folder, patch.object(wd,"entries",side_effect=maps.__getitem__), patch.object(wd,"read",side_effect=[page.split("<form>")[0], page, page]):
+            data = Path(folder)
+            self.assertFalse(wd.search(data, normalize)[0])
+            self.assertTrue(wd.search(data, normalize)[0])
+            self.assertFalse(wd.search(data, normalize)[0])
+            (data/"profile.json").write_text('{"skills":["Java"]}')
+            self.assertTrue(wd.search(data, normalize)[0])

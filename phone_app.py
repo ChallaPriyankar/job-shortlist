@@ -2,6 +2,8 @@
 from html import escape, unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from local_data import read_json, saved_cards
 from pathlib import Path
 import re
 import subprocess
@@ -38,10 +40,11 @@ def saved_openings():
     if not path.exists():
         return ""
     cards = []
-    profile = json.loads((path.parent / "profile.json").read_text(encoding="utf-8-sig"))
+    profile = read_json(path.parent / "profile.json")
     applied = applied_urls(path.parent) | unavailable_urls(path.parent)
-    approved = current_forms(path.parent)
-    for job in json.loads(path.read_text(encoding="utf-8")):
+    approved = current_forms(path.parent, include_stale=True)
+    stale = bool(approved) and not current_forms(path.parent)
+    for job in saved_cards(path):
         if job["url"] not in approved or not experience_fits(job["title"] + " " + job["details"], profile):
             continue
         url = urlsplit(job["url"])
@@ -53,11 +56,13 @@ def saved_openings():
             f'<li data-company="{company}" data-role="{title}" data-location="{escape(job["location"])}">'
             f'<h3>{company} · {title}</h3>'
             f'<p>{escape(job["location"])} · {escape(job["details"])}</p>'
+            + ("<strong>Not re-verified</strong>" if stale else "") +
             f'<a href="{escape(job["url"])}" aria-label="Apply at {company} for {title}">Apply at {company}</a></li>'
         )
     if not cards:
         return ""
-    return '<section class="saved-openings"><h2>Saved openings</h2><ul>' + "".join(cards) + "</ul></section>"
+    notice = "<p>Verification is over 24 hours old. Check availability before applying.</p>" if stale else ""
+    return '<section class="saved-openings"><h2>Saved openings</h2>' + notice + '<ul>' + "".join(cards) + "</ul></section>"
 
 
 def refresh(area=False):
@@ -88,7 +93,7 @@ def area_result(start):
         if area_status == "running":
             return {"status": "running"}
         if AREA_FILE.exists() and time.time() - AREA_FILE.stat().st_mtime < 600:
-            result = json.loads(AREA_FILE.read_text(encoding="utf8"))
+            result = read_json(AREA_FILE, {})
             excluded = applied_urls(AREA_FILE.parent) | unavailable_urls(AREA_FILE.parent)
             result["jobs"] = [c for c in result["jobs"] if canonical_url(c["url"]) not in excluded]
             return dict(result, status="done")
@@ -167,14 +172,30 @@ class App(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         return path[len(MOUNT):] if path.startswith(MOUNT) else path.lstrip("/")
 
+    def valid_host(self):
+        allowed = {"127.0.0.1:8512", "localhost:8512"}
+        tail = (os.getenv("JOB_SEARCH_TAILNET_HOST") or read_json(ROOT / "data/phone_host.json", {}).get("hostname", "")).lower().rstrip(".")
+        if re.fullmatch(r"[\w-]+(?:\.[\w-]+)+\.ts\.net", tail):
+            allowed.update((tail, tail + ":443"))
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) == 1 and hosts[0].lower() in allowed:
+            return True
+        self.send_error(421)
+        return False
+
     def do_GET(self):
+        if not self.valid_host():
+            return
         route = self.route()
         if urlsplit(self.path).path == "/jobs":
             self.send_response(308)
             self.send_header("Location", MOUNT)
             self.end_headers()
         elif not route:
-            self.send(page().encode("utf-8"), "text/html; charset=utf-8")
+            try:
+                self.send(page().encode("utf-8"), "text/html; charset=utf-8")
+            except ValueError:
+                self.send_error(500, "Invalid local job data")
         elif route in ASSETS:
             self.send((ROOT / "phone" / route).read_bytes(), ASSETS[route])
         elif route == "area":
@@ -187,6 +208,8 @@ class App(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global status
+        if not self.valid_host():
+            return
         if self.route() not in ("refresh", "area"):
             self.send_error(404)
             return

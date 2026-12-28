@@ -1,5 +1,7 @@
 """Fail closed for saved listings and aggregator pages without an application form."""
 import json
+from local_data import read_json
+from urllib.error import HTTPError, URLError
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -102,28 +104,34 @@ def rendered_form(url, words):
 
 
 def verify(card):
+    return verification(card) == "verified"
+
+
+def verification(card):
     try:
         req = Request(card["url"], headers={"User-Agent": "PersonalJobSearch/1.0"})
         with urlopen(req, timeout=8) as response:
             final = response.geturl()
             if not direct_destination(card["url"], final):
-                return False
+                return "redirect to non-direct page"
             html = response.read().decode("utf8", errors="replace")
         if card["url"] == VERNOSOFT:
-            return vernosoft_form(card["title"])
+            return "verified" if vernosoft_form(card["title"]) else "no form found"
         words = re.findall(r"[a-z0-9]+", card["title"].casefold())
         text = visible(html).casefold()
         if not words or closed(html):
-            return False
+            return "closed"
         if all(w in text for w in words) and has_application(html):
-            return True
+            return "verified"
         host = urlsplit(card["url"]).hostname
         if host in ("apply.workable.com", "job-boards.greenhouse.io", "boards.greenhouse.io",
                     "jobs.ashbyhq.com", "jobs.smartrecruiters.com") and not re.search(r"<form\b", html, re.I):
-            return rendered_form(final, words)
-        return False
-    except (HTTPException, OSError, ValueError):
-        return False
+            return "verified" if rendered_form(final, words) else "no form found"
+        return "no form found"
+    except HTTPError as exc:
+        return "closed" if exc.code in (404, 410) else f"HTTP {exc.code}"
+    except (HTTPException, OSError, ValueError) as exc:
+        return "timeout" if isinstance(getattr(exc, "reason", exc), TimeoutError) else type(exc).__name__
 
 
 def check_saved(data, cards):
@@ -135,8 +143,8 @@ def check_saved(data, cards):
     print(f"Saved application forms verified: {len(passed)}/{len(cards)}")
 
 
-def current_forms(data):
+def current_forms(data, include_stale=False):
     path = data / "verified_saved.json"
-    if path.exists() and datetime.now().timestamp() - path.stat().st_mtime < 86400:
-        return set(json.loads(path.read_text()))
+    if path.exists() and (include_stale or datetime.now().timestamp() - path.stat().st_mtime < 86400):
+        return set(read_json(path, []))
     return set()
