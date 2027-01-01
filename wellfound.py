@@ -61,11 +61,13 @@ def detail(row, job_type, earliest, cities, profile):
         location = "Remote - " + ", ".join(remote)
     else:
         return
+    from weekday_jobs import employer_link
+    destination = employer_link(html)
     return job_type(post["hiringOrganization"]["name"], post["title"], location,
-                    description, "https://wellfound.com/" + path, date, not local)
+                    description, destination or "https://wellfound.com/" + path, date, not local)
 
 
-def collect_public(job_type, earliest, role, senior, cities, profile):
+def collect_public(job_type, earliest, role, senior, cities, profile, cache=None):
     candidates, jobs, errors, pages = {}, [], 0, 0
     for city in ("bangalore", "hyderabad", "india"):
         for category in ("backend-engineer", "software-engineer", "machine-learning-engineer", "full-stack-developer"):
@@ -85,7 +87,24 @@ def collect_public(job_type, earliest, role, senior, cities, profile):
         raise ValueError("No readable Wellfound indexes")
     for row in candidates.values():
         try:
-            job = detail(row, job_type, earliest, cities, profile)
+            if cache:
+                from dataclasses import asdict
+                url = f"https://wellfound.com/jobs/{row['id']}-{row['slug']}"
+                if url in cache.excluded:
+                    continue
+                def fetch():
+                    item = detail(row, job_type, earliest, cities, profile)
+                    if item:
+                        return dict(asdict(item), published=item.published.isoformat())
+                record = cache.load(url, {"row": row, "profile": profile}, fetch)
+                if not record:
+                    continue
+                record["published"] = datetime.fromisoformat(record["published"])
+                if record["published"] < earliest:
+                    continue
+                job = job_type(**record)
+            else:
+                job = detail(row, job_type, earliest, cities, profile)
             if job:
                 jobs.append(job)
         except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError):

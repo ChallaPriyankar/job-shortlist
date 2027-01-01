@@ -67,6 +67,14 @@ flowchart LR
 | `data/` | Private profile, reports, history and optional saved or excluded links |
 | `test_*.py` | Offline tests for experience filters, application checks and Weekday parsing |
 
+## Incremental searches
+
+Each run reads current board indexes. Greenhouse uses its summary endpoint first. SmartRecruiters, Breezy and Wellfound also filter summaries before requesting details. Lever, Ashby and Workable send full feeds, so screening there saves parsing work but cannot reduce the initial download. Weekday uses a separate sitemap cache and a bounded batch.
+
+The local `data/listing_cache.sqlite3` stores public details keyed by source, URL and a fingerprint of the listing. Changed metadata triggers a fresh read. Unchanged details are refreshed after six hours, or 24 hours for bulk rows and records with update timestamps. Entries older than seven days are pruned at startup. A failed download does not replace a good entry or extend its lifetime. Only listings present on the current feeds are reused. Ranking, exclusions and application checks run again.
+
+The search breakdown distinguishes screened index rows, detail requests, bulk rows parsed, reused details and postings passed to ranking. Index and cache counters cover the collectors using each stage, not every raw listing on all sites. The decision history contains postings that reached ranking.
+
 ## Optional local dashboard
 
 The dashboard accepts only `127.0.0.1:8512`, `localhost:8512` and the exact private Tailscale DNS name configured in `data/phone_host.json` as `{"hostname":"device.example.ts.net"}`. The environment variable `JOB_SEARCH_TAILNET_HOST` overrides that file. Other hosts receive HTTP 421. Saved openings verified over 24 hours ago carry a stale-status warning.

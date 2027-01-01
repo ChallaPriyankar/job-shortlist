@@ -7,6 +7,28 @@ from job_search import Job, rank, needs_review
 
 
 class DetectionTests(TestCase):
+    def test_explicit_office_field(self):
+        self.assertTrue(self.match(location="India", details="Location: Pune/Hyderabad/Bengaluru\nPython. 1-2 years of experience"))
+        for field in ("Offices in Hyderabad", "Location: Mumbai", "Location: Pune\nClients in Bangalore"):
+            self.assertIsNone(self.match(location="India", details=field+"\nPython. 1-2 years of experience"))
+
+    def test_production_ml_title(self):
+        from job_search import candidate_title
+        details = "Deep learning in Python. Train a model in production. 1-2 years of experience."
+        self.assertTrue(self.match("Data Scientist", details=details))
+        self.assertIsNone(self.match("Data Scientist", details="Python, SQL, dashboards. 1-2 years of experience."))
+        self.assertIsNone(self.match("Senior Data Scientist", details=details))
+        self.assertIsNone(self.match("Data Scientist", details=details.replace("1-2", "2-4")))
+        self.assertTrue(candidate_title("Member of Technical Staff"))
+        self.assertFalse(candidate_title("Senior Member of Technical Staff"))
+
+    def test_skill_variants(self):
+        now = datetime.now(timezone.utc)
+        job = Job("Demo", "Software Engineer I", "Bangalore", "RESTful APIs, LLMs, Postgres, CI / CD",
+                  "https://example.org/job/1", now, False)
+        profile = dict(max_years=2, skills=["REST", "LLM", "PostgreSQL", "CI/CD", "Java"])
+        self.assertEqual(rank(job, profile, now, 30)[1], profile["skills"][:-1])
+
     def test_manual_review_preserves_hard_limits(self):
         now = datetime.now(timezone.utc)
         def check(details, city="BLR"):

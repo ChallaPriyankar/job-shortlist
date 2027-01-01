@@ -1,6 +1,9 @@
 """Collect public job listings and generate a local shortlist."""
 
 import argparse
+import discovery
+import search_insights
+from discovery import counts as audit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
@@ -20,6 +23,7 @@ from urllib.request import Request, urlopen
 
 
 from local_data import read_json, saved_cards
+from incremental import ListingCache
 
 ROOT = Path(__file__).resolve().parent
 NEW_MATCH_TARGET = 10
@@ -56,6 +60,9 @@ def title_patterns(profile):
 
 
 def experience_limits(text):
+    text = re.sub(r"\((\d+)\)(?=\s*(?:years?|yrs?)\b)",r"\1",text,flags=re.I)
+    for n,word in enumerate("zero one two three four five six seven eight nine ten".split()):
+        text = re.sub(r"\b"+word+r"(?=\s+years?\b)",str(n),text,flags=re.I)
     text = re.sub(r"\btwo(?=\s+years?\b)", "2", text, flags=re.I)
     text = re.sub(r"\byear\(s\)", "years", text, flags=re.I)
     for match in YEARS.finditer(text):
@@ -102,6 +109,13 @@ def required_text(text):
 
 def experience_fits(text, profile):
     actual = profile.get("professional_years", 1)
+    for group in re.finditer(r"\b(\d+\+?\s*\[[\d+ /]+\])\s*years?\b",text,re.I):
+        if min(map(int,re.findall(r"\d+",group[1]))) > actual:
+            return False
+    # A mandatory item can share a flattened paragraph with a preferred skill.
+    for match in re.finditer(r"\b(\d+)\s*\+\s*(?:years?|yrs?)\s+(?:of\s+)?(?:[\w-]+\s+){0,5}experience\b", text,re.I):
+        if int(match[1]) > actual and not re.search(r"preferred|optional|bonus|nice.to.have",text[max(0,match.start()-35):match.end()+25],re.I):
+            return False
     cap = profile["max_years"]
     for low, high, _ in experience_limits(required_text(text)):
         if low > actual or high > cap:
@@ -127,6 +141,9 @@ class Job:
     url: str
     published: datetime | None
     remote: bool
+    reason: str = "Pending"
+    source: str = ""
+    semantic: float = 0
 
 
 def normalize(source, company, row):
@@ -227,22 +244,67 @@ def workable_feed(url):
                     raise OSError("Workable temporarily rate-limited this feed. Results incomplete.") from error
 
 
-def smartrecruiters_jobs(url, company, earliest):
+def candidate_title(title):
+    # Fetch details before deciding whether a nonstandard title fits.
+    level = re.sub(r"\bmember of technical staff\b", "mts", title, flags=re.I)
+    return not re.search(SENIOR, level, re.I) and any(
+        re.search(pattern, title, re.I) for pattern in
+        (ROLE, discovery.ENGINEERING_TITLE, discovery.MODEL_TITLE))
+
+
+def plausible_location(job):
+    location = job.location.strip()
+    if re.search(OFFICE_CITIES, location, re.I) or location.lower() in ("india", "unknown", ""):
+        return True
+    remote = job.remote or re.search(r"\b(remote|home[- ]based|work from home)\b", location, re.I)
+    return bool(remote and (re.search(INDIA + r"|\b(worldwide|global|anywhere|apac|asia.pacific|asia)\b", location, re.I)
+                            or re.fullmatch(r"remote|home[- ]based|work from home", location, re.I)))
+
+
+def screen(job, earliest, cache):
+    cache.count("Index rows")
+    level = re.sub(r"\bmember of technical staff\b", "mts", job.title, flags=re.I)
+    if canonical_url(job.url) in cache.excluded:
+        reason = "Previously excluded"
+    elif job.published and earliest and job.published < earliest:
+        reason = "Expired by age"
+    elif re.search(SENIOR, level, re.I) or re.search(r"\bintern(?:ship)?\b", job.title, re.I):
+        reason = "Level or internship"
+    elif not candidate_title(job.title) and not re.search(r"\b(engineer|developer|programmer|mts|scientist)\b", job.title, re.I):
+        reason = "Unrelated title"
+    elif not plausible_location(job):
+        reason = "Outside locations"
+    else:
+        return True
+    cache.count(reason)
+    return False
+
+
+def smartrecruiters_jobs(url, company, earliest, cache=None):
     jobs, skipped, offset = [], 0, 0
     while True:
         page = fetch_board_json(f"{url}?country=in&limit=100&offset={offset}")
         rows = page["content"]
         for row in rows:
             title, geo = row["name"], row["location"]
-            if not re.search(ROLE, title, re.I) or re.search(SENIOR, title, re.I):
+            if not cache and not candidate_title(title):
                 continue
-            if geo.get("remote") is not True and not re.search(OFFICE_CITIES, geo.get("city") or "", re.I):
+            if geo.get("remote") is not True and geo.get("city") and not re.search(OFFICE_CITIES, geo["city"], re.I):
                 continue
             try:
                 published = row.get("releasedDate")
                 if published and datetime.fromisoformat(published) < earliest:
                     continue
-                detail = fetch_board_json(f"{url}/{row['id']}")
+                endpoint = f"{url}/{row['id']}"
+                if cache:
+                    preview = normalize("smartrecruiters", company, dict(row, postingUrl=row.get("postingUrl") or endpoint))
+                    if not screen(preview, earliest, cache):
+                        continue
+                def fetch():
+                    result = fetch_board_json(endpoint)
+                    normalize("smartrecruiters", company, row | result)
+                    return result
+                detail = cache.load(endpoint, row, fetch) if cache else fetch()
                 jobs.append(normalize("smartrecruiters", company, row | detail))
             except (OSError, KeyError, TypeError, ValueError, AttributeError):
                 skipped += 1
@@ -251,43 +313,72 @@ def smartrecruiters_jobs(url, company, earliest):
             return jobs, skipped
 
 
-def collect(board, earliest):
+def collect(board, earliest, cache=None):
     source, slug, company = board
     if source == "wellfound":
         from wellfound import collect_public
         return collect_public(Job, earliest, ROLE, SENIOR, OFFICE_CITIES,
-                              read_json(ROOT / "data/profile.json"))
+                              read_json(ROOT / "data/profile.json"), cache)
     if source == "weekday":
         from weekday_jobs import search
-        return search(ROOT / "data", normalize)
+        return search(ROOT / "data", normalize, excluded=cache.excluded if cache else ())
     url = ENDPOINTS[source].format(slug)
     if source == "smartrecruiters":
-        return smartrecruiters_jobs(url, company, earliest)
+        return smartrecruiters_jobs(url, company, earliest, cache)
+    if cache and source == "greenhouse":
+        url = url.split("?")[0]
     payload = workable_feed(url) if source == "workable" else fetch_board_json(url)
     rows = payload if source in ("lever", "breezy") else payload["jobs"]
     jobs = []
     skipped = 0
+    seen = set()
     for row in rows:
         if source == "ashby" and row.get("isListed") is False:
             continue
         try:
+            if cache:
+                header = {k:v for k,v in row.items() if k not in (
+                    "content", "descriptionPlain", "descriptionHtml", "additionalPlain", "additional", "lists")}
+                header["description"] = ""
+                preview = normalize(source, company, header)
+                if not screen(preview, earliest, cache):
+                    continue
+                key = source + ":" + slug + ":" + canonical_url(preview.url)
+                if key in seen:
+                    cache.count("Duplicate URLs")
+                    continue
+                if source == "greenhouse":
+                    def fetch_description():
+                        detail = fetch_board_json(f"{url}/{int(row['id'])}")
+                        if detail.get("id") != row["id"] or not detail.get("content"):
+                            raise ValueError("Invalid job detail")
+                        return normalize(source, company, row | detail).description
+                    preview.description = cache.load(key, row, fetch_description)
+                elif source != "breezy":
+                    if source == "workable" and not row.get("description"):
+                        raise ValueError("Missing posting details")
+                    preview.description = cache.load(key, row, lambda: normalize(source, company, row).description, bulk=True)
+                if source != "breezy":
+                    jobs.append(preview)
+                    seen.add(key)
+                    continue
             if source == "breezy":
-                if not re.search(ROLE, row["name"], re.I) or re.search(SENIOR, row["name"], re.I):
+                if not candidate_title(row["name"]):
                     continue
                 if not row["url"].startswith(f"https://{slug}.breezy.hr/p/"):
                     raise ValueError("Unexpected posting URL")
-                with urlopen(row["url"], timeout=12) as response:
-                    html = response.read().decode("utf-8")
-                blocks = re.findall(r'<script[^>]*ld[+]json[^>]*>(.*?)</script>', html, re.S | re.I)
-                for block in blocks:
-                    posting = json.loads(block)
-                    if isinstance(posting, dict) and posting.get("@type") == "JobPosting":
-                        row = dict(row, description=posting["description"])
-                        break
+                def fetch_breezy():
+                    with urlopen(row["url"], timeout=12) as response:
+                        html = response.read().decode("utf-8")
+                    for block in re.findall(r'<script[^>]*ld[+]json[^>]*>(.*?)</script>', html, re.S | re.I):
+                        posting = json.loads(block)
+                        if isinstance(posting, dict) and posting.get("@type") == "JobPosting":
+                            return posting["description"]
+                row = dict(row, description=cache.load(key, row, fetch_breezy) if cache else fetch_breezy())
             if source in ("workable", "breezy") and not row.get("description"):
                 raise ValueError("Missing posting details")
             jobs.append(normalize(source, company, row))
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
             skipped += 1
     return jobs, skipped
 
@@ -301,8 +392,8 @@ def canonical_url(url):
 
 
 def unavailable_urls(data):
-    path = data / "unavailable_urls.json"
-    return {canonical_url(url) for url in read_json(path, [])}
+    return {canonical_url(url) for name in ("unavailable_urls.json", "dismissed_urls.json")
+            for url in read_json(data / name, [])}
 
 
 def applied_urls(data):
@@ -313,20 +404,48 @@ def applied_urls(data):
 def rank(job, profile, now, max_age, *, include_review=False):
     from availability import direct_destination
     if not direct_destination(job.url, job.url):
+        job.reason = "Unsupported link"
+        audit[job.reason] += 1
         return None
     if re.search(r"\bhevo\b", job.company, re.I):
+        job.reason = "Excluded employer"
+        audit[job.reason] += 1
         return None
     role, senior = title_patterns(profile)
-    if not re.search(role, job.title, re.I) or re.search(senior, job.title, re.I):
+    level_title = re.sub(r"\bmember of technical staff\b", "mts", job.title, flags=re.I)
+    if re.search(senior, level_title, re.I):
+        job.reason = "Seniority"
+        audit[job.reason] += 1
+        return None
+    if not (re.search(role, job.title, re.I) or job.semantic
+            or discovery.engineering(job.title, job.description)):
+        job.reason = "Role mismatch"
+        audit[job.reason] += 1
         return None
     if re.search(r"\b(?:intern|internship)\b", job.title, re.I):
+        job.reason = "Internship"
+        audit[job.reason] += 1
         return None
     location = job.location
+    if not job.remote and location.strip().lower() == "india":
+        # Only use an explicit location field, never an employer's office list in prose.
+        field = re.search(r"(?im)^[ \t]*(?:job |work )?locations?[ \t]*:[ \t]*([^\n.;]{1,160})", job.description)
+        if field:
+            cities = [city.strip() for city in re.split(r"[,/|]", field[1])
+                      if re.fullmatch(OFFICE_CITIES, city.strip(), re.I)]
+            if cities:
+                location = job.location = ", ".join(cities) + ", India"
     office_required = re.search(r"\b(?:hybrid|on.site|in.office)\b", location, re.I)
     remote = not office_required and (job.remote or bool(re.search(r"\b(?:remote|home[- ]based|work from home)\b", location, re.I)))
     india = bool(re.search(INDIA, location, re.I))
     global_remote = bool(re.search(r"\b(?:worldwide|global|anywhere)\b", location, re.I))
     regional_remote = bool(re.search(r"\b(?:apac|asia.pacific|asia)\b", location, re.I))
+    if remote and re.search(
+            r"\b(?:u\.?s\.?a?\.? citizenship (?:is )?required|must be (?:an? )?(?:u\.?s\.? citizen|based in (?:the )?(?:us\b|united states|canada|uk\b))|(?:us|usa|united states|canada|uk)[ -]only)\b",
+            job.description, re.I):
+        job.reason = "Location"
+        audit[job.reason] += 1
+        return None
     if not remote and re.search(OFFICE_CITIES, location, re.I):
         location_score = 10
         eligibility = "Bengaluru or Hyderabad listed. Confirm office and work authorization requirements."
@@ -337,25 +456,38 @@ def rank(job, profile, now, max_age, *, include_review=False):
         location_score = 6
         eligibility = "Remote. Confirm that the employer can hire in India."
     else:
+        job.reason = "Location"
+        audit[job.reason] += 1
         return None
     requirements = required_text(job.description)
     years = [low for low, _, _ in experience_limits(requirements)]
     if not experience_fits(job.title + " " + job.description, profile):
+        job.reason = "Experience"
+        audit[job.reason] += 1
         return None
     early_career = bool(years or re.search(r"\b(?:junior|associate|graduate|entry.level|early[- ]careers?|(?:engineer|sde|swe)\s*(?:-\s*)?(?:i|1))\b", job.title, re.I))
     if not include_review and not early_career and not re.search(r"freshers?|new grad|entry.level|early[- ]careers? (?:role|position|opportunity)", requirements, re.I):
+        job.reason = "Early career unclear"
+        audit[job.reason] += 1
         return None
     age = (now - job.published).total_seconds() / 86400 if job.published else None
     if age is not None and age > max_age:
+        job.reason = "Too old"
+        audit[job.reason] += 1
         return None
     content = f"{job.title} {job.description}"
+    aliases = {"rest": r"REST(?:ful)?", "llm": r"LLMs?|large language models?",
+               "microservices": r"micro[- ]?services?", "postgresql": r"Postgres(?:QL)?",
+               "ci/cd": r"CI\s*[/\-]\s*CD", "spring boot": r"Spring[- ]?Boot"}
     matched = [skill for skill in profile["skills"]
-               if re.search(r"(?<!\w)" + re.escape(skill) + r"(?!\w)", content, re.I)]
+               if re.search(r"(?<!\w)(?:" + aliases.get(skill.lower(), re.escape(skill)) + r")(?!\w)", content, re.I)]
     if "Spring Boot" in matched and "Spring" in matched:
         matched.remove("Spring")
     if "GCP" in matched and "Google Cloud" in matched:
         matched.remove("Google Cloud")
     if not matched:
+        job.reason = "No matching skills"
+        audit[job.reason] += 1
         return None
     score = (
         min(35, len(matched) * 7) + (25 if early_career else 12)
@@ -391,7 +523,7 @@ def report(path, matches, failures, count, total_boards, successful_boards, now,
     coverage = ("Only postings with a source publication timestamp in the last 24 hours are shown."
                 if today_only else "New matches appear first, with priority given to jobs published in the last 24 hours.")
     target = "" if today_only else f" · {len(new_urls)} new matches (target {NEW_MATCH_TARGET})"
-    rows, review, uncertain = [], [], []
+    rows, review = [], []
     for job, (score, skills, eligibility, experience) in matches:
         date = job.published.strftime("%Y-%m-%d %H:%M %Z") if job.published else "Unknown"
         if published_within_day(job, now):
@@ -401,7 +533,7 @@ def report(path, matches, failures, count, total_boards, successful_boards, now,
         hint = escape(location_hint(job))
         group = review if needs_review((score, skills, eligibility, experience)) else rows
         if "Could not verify" in eligibility:
-            group = uncertain
+            continue
         group.append(
             f'<tr><th scope="row"><a href="{escape(job.url)}"><span data-area="{hint}">{escape(job.title)}</span></a>{new_label}</th>'
             + "".join(f"<td>{escape(cell)}</td>" for cell in cells) + "</tr>"
@@ -419,12 +551,13 @@ def report(path, matches, failures, count, total_boards, successful_boards, now,
 th,td{{text-align:left;padding:.7rem;vertical-align:top;border-bottom:1px solid #ddd}}
 thead{{background:#edf1f6}} .table{{overflow-x:auto}}</style>
 <main><h1>Job shortlist</h1>
-<p>{now:%Y-%m-%d %H:%M UTC} · {successful_boards}/{total_boards} boards reached · {count} postings collected · {len(matches)} matches shown ({len(review)} for review, {len(uncertain)} unverified) · {fresh_count} published in the last 24 hours{target}</p>
+<p>{now:%Y-%m-%d %H:%M UTC} · {successful_boards}/{total_boards} boards reached · {count} postings collected · {len(matches)} matches shown ({len(review)} for eligibility review) · {fresh_count} published in the last 24 hours{target}</p>
+{discovery.dashboard()}
 <p>{coverage} Open the original posting to verify eligibility before applying.</p>
-{f"<h2>Collection issues</h2><ul>{messages}</ul>" if messages else ""}
+{f"<details><summary>Collection issues</summary><ul>{messages}</ul></details>" if messages else ""}
 {section("Shortlist", rows)}
 {section("Manual review", review)}
-{section("Could not verify, check manually", uncertain)}</main></html>"""
+</main></html>"""
     temporary = None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
@@ -464,6 +597,8 @@ def write_shortlist(path, matches, failures, counts, now, today_only, use_score_
                      + [entry for entry in matches if needs_review(entry[1])][:20])
         urls = {canonical_url(job.url) for job, _ in shortlist}
         new_urls = urls - seen
+        for job,_ in shortlist:
+            job.is_new = canonical_url(job.url) in new_urls
         report(path, shortlist, failures, *counts, now, False, new_urls)
         db.executemany("INSERT OR IGNORE INTO shown VALUES (?)", ((url,) for url in seen | urls))
     return shortlist, len(new_urls)
@@ -499,26 +634,49 @@ def main():
     now = datetime.now(timezone.utc)
     failures, jobs = [], []
     successful_boards = 0
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    audit.clear()
+    extra, state = discovery.expand(boards,data,failures)
+    boards.extend(extra)
+    dynamic = {tuple(board) for board in extra}
+    cache = ListingCache(data, applied_urls(data) | unavailable_urls(data))
+    with closing(cache), ThreadPoolExecutor(max_workers=12) as pool:
         earliest = now - timedelta(days=min(args.max_age, 1) if args.today_only else args.max_age)
         # Start paced requests early so other collectors can run during cooldowns.
         order = sorted(boards, key=lambda board: board[0] != "workable")
-        pending = {tuple(board): pool.submit(collect, board, earliest) for board in order}
+        pending = {tuple(board): pool.submit(collect, board, earliest, cache) for board in order}
         futures = [(board, pending[tuple(board)]) for board in boards]
-        for (_, _, company), future in futures:
+        for board, future in futures:
+            _, slug, company = board
+            if tuple(board) in dynamic:
+                history = state["history"][discovery.key(slug)] = {"last":now.isoformat()}
             try:
                 collected, skipped = future.result()
             except Exception as error:
                 failures.append(f"{company}: {type(error).__name__}: {error}")
                 continue
             successful_boards += 1
+            if tuple(board) in dynamic:
+                audit["Additional boards reached"] += 1
+                history["relevant"] = any(re.search(OFFICE_CITIES,j.location,re.I) or
+                    (j.remote and re.search(INDIA+"|worldwide|global",j.location,re.I)) for j in collected)
+            for j in collected:
+                j.source = ":".join(board[:2])
             jobs.extend(collected)
             if skipped:
                 failures.append(f"{company}: skipped {skipped} unavailable or malformed records")
 
+    try:
+        audit.update(cache.counts)
+        search_insights.embed(jobs,ROLE)
+    except (ImportError,ValueError) as error:
+        failures.append(f"Semantic matching unavailable: {error}")
+    audit["Semantic role suggestions"] = sum(bool(j.semantic) for j in jobs)
+    audit["Postings collected"] = len(jobs)
     matches = []
     for job in jobs:
         if args.today_only and not published_within_day(job, now):
+            job.reason = "Outside 24 hours"
+            audit[job.reason] += 1
             continue
         result = rank(job, profile, now, args.max_age, include_review=not args.area_scan)
         # Missing experience costs ranking points. Keep these in review only,
@@ -529,6 +687,10 @@ def main():
             if result[0] < minimum_score:
                 result = (*result[:3], result[3] + " Below shortlist score threshold.")
             matches.append((job, result))
+        elif result:
+            job.reason = "Below score threshold"
+            audit[job.reason] += 1
+    audit["Candidates before exclusions"] = len(matches)
     matches.sort(key=lambda entry: (
         not needs_review(entry[1]),
         published_within_day(entry[0], now),
@@ -561,36 +723,48 @@ def main():
             urls.update(canonical_url(url) for url in current_forms(data))
     print(f"Before exclusions: {len(matches)} candidates, {sum(needs_review(r) for _, r in matches)} for review, "
           f"{sum(canonical_url(j.url) in applied for j, _ in matches)} already applied")
+    prior = set(urls)
+    dismissed = {canonical_url(u) for u in read_json(data/"dismissed_urls.json", [])}
     for job, result in matches:
         url = canonical_url(job.url)
+        if url in prior:
+            reason = "Already applied" if url in applied else "Dismissed" if url in dismissed else "Saved or unavailable"
+            job.reason=reason
+            audit[reason] += 1
+            continue
         identity = tuple(" ".join(value.casefold().split()) for value in (job.company, job.title, job.location))
         if url in urls or identity in identities:
+            job.reason = "Duplicate"
+            audit[job.reason] += 1
+            continue
+        if urlsplit(url).hostname == "wellfound.com":
+            job.reason = "Discovery only, no direct form"
+            audit[job.reason] += 1
             continue
         urls.add(url)
         identities.add(identity)
         shortlist.append((job, result))
-    listings = [entry for entry in shortlist if urlsplit(entry[0].url).hostname == "wellfound.com"]
+    # Discovery-only pages cannot establish a working application form.
     shortlist = [entry for entry in shortlist if urlsplit(entry[0].url).hostname != "wellfound.com"]
     if shortlist:
         from availability import verification
-        verified, uncertain = [], []
+        verified = []
         with ThreadPoolExecutor(max_workers=4) as pool:
             checks = pool.map(verification, ({"title": job.title, "url": job.url} for job, _ in shortlist))
             for (job, result), reason in zip(shortlist, checks):
+                job.reason = "Verified" if reason=="verified" else "Form check: "+reason
                 if reason == "verified":
                     verified.append((job, result))
                     continue
+                audit["Form verification failed"] += 1
                 message = f"{job.company} - {job.title}: {reason}"
                 print(message.encode("ascii", "backslashreplace").decode())
                 with (data / "verification.log").open("a", encoding="utf-8") as log:
                     log.write(f"{now.isoformat()} {message}\n")
-                if reason not in ("closed", "redirect to non-direct page") and not args.area_scan:
-                    score, skills, eligibility, experience = result
-                    uncertain.append((job, (score, skills, f"Could not verify ({reason}). {eligibility}", experience)))
         print(f"Application forms verified: {len(verified)}/{len(shortlist)}")
-        shortlist = verified + uncertain
-    if not args.area_scan and not args.today_only:
-        shortlist.extend(listings)
+        shortlist = verified
+    audit["Verified forms"] = len(shortlist)
+    print(dict(audit))
     if args.area_scan:
         if not successful_boards:
             return 1
@@ -616,6 +790,9 @@ def main():
         path, shortlist, failures, (len(jobs), len(boards), successful_boards), now,
         args.today_only, args.min_score is None,
     )
+    if not args.today_only:
+        search_insights.record(data,now,jobs,shortlist,{canonical_url(j.url) for j,_ in shortlist if j.is_new},state,canonical_url)
+        discovery.save(data,state)
     fresh_count = sum(published_within_day(job, now) for job, _ in shortlist)
     print(f"{successful_boards}/{len(boards)} boards reached. {len(jobs)} postings collected. "
           f"{len(shortlist)} matches shown, including {fresh_count} published in the last 24 hours.")

@@ -13,6 +13,12 @@ from local_data import read_json
 
 
 class ReviewTests(TestCase):
+    @patch("availability._check_once", side_effect=["HTTP 502", "verified", "closed"])
+    def test_gateway_retry(self, check):
+        self.assertEqual(verification({}), "verified")
+        self.assertEqual(verification({}), "closed")
+        self.assertEqual(check.call_count, 3)
+
     def test_title_configuration(self):
         import re
         role, exclude = j.title_patterns({"target_titles": ["Platform Engineer", "DevOps"],
@@ -52,8 +58,10 @@ class ReviewTests(TestCase):
             os.utime(path, (1, 1))
             with self.assertLogs(level="WARNING"):
                 html = phone.saved_openings()
-            self.assertIn("Developer", html)
-            self.assertIn("Not re-verified", html)
+            self.assertEqual("", html)
+            os.utime(path, None)
+            with self.assertLogs(level="WARNING"):
+                self.assertIn("Developer", phone.saved_openings())
             path.write_text("{")
             with self.assertRaisesRegex(ValueError, "verified_saved.json"):
                 read_json(path)

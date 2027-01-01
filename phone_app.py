@@ -42,8 +42,7 @@ def saved_openings():
     cards = []
     profile = read_json(path.parent / "profile.json")
     applied = applied_urls(path.parent) | unavailable_urls(path.parent)
-    approved = current_forms(path.parent, include_stale=True)
-    stale = bool(approved) and not current_forms(path.parent)
+    approved = current_forms(path.parent)
     for job in saved_cards(path):
         if job["url"] not in approved or not experience_fits(job["title"] + " " + job["details"], profile):
             continue
@@ -56,13 +55,11 @@ def saved_openings():
             f'<li data-company="{company}" data-role="{title}" data-location="{escape(job["location"])}">'
             f'<h3>{company} · {title}</h3>'
             f'<p>{escape(job["location"])} · {escape(job["details"])}</p>'
-            + ("<strong>Not re-verified</strong>" if stale else "") +
             f'<a href="{escape(job["url"])}" aria-label="Apply at {company} for {title}">Apply at {company}</a></li>'
         )
     if not cards:
         return ""
-    notice = "<p>Verification is over 24 hours old. Check availability before applying.</p>" if stale else ""
-    return '<section class="saved-openings"><h2>Saved openings</h2>' + notice + '<ul>' + "".join(cards) + "</ul></section>"
+    return '<section class="saved-openings"><h2>Saved openings</h2>' + '<ul>' + "".join(cards) + "</ul></section>"
 
 
 def refresh(area=False):
@@ -75,7 +72,7 @@ def refresh(area=False):
         if area:
             command.append("--area-scan")
         run = subprocess.run(command,
-                             cwd=ROOT, timeout=240 if area else 150, capture_output=True,
+                             cwd=ROOT, timeout=270, capture_output=True,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         result = "done" if run.returncode == 0 else "failed"
     except (OSError, subprocess.TimeoutExpired):
@@ -111,9 +108,16 @@ def page():
         '<main><h1>Job shortlist</h1><p>Refresh to find jobs.</p></main></html>'
     )
     applied = applied_urls(report.parent) | unavailable_urls(report.parent)
+    if report.exists() and time.time() - report.stat().st_mtime >= 86400:
+        content = content.split("<main>", 1)[0] + (
+            "<main><h1>Job shortlist</h1><p>Checks are over 24 hours old. "
+            "Refresh jobs to recheck application forms.</p></main></html>"
+        )
     content = re.sub(
         r'<tr><th scope="row"><a href="([^"]+)">.*?</tr>',
-        lambda row: "" if canonical_url(unescape(row[1])) in applied else row[0],
+        lambda row: "" if (canonical_url(unescape(row[1])) in applied
+                            or urlsplit(row[1]).hostname == "wellfound.com"
+                            or "Could not verify" in row[0]) else row[0],
         content, flags=re.S,
     )
     content = content.replace("<tbody></tbody>",

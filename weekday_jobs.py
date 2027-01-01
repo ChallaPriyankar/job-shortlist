@@ -34,6 +34,38 @@ def entries(url):
         yield node.findtext("{*}loc", ""), node.findtext("{*}lastmod", "")
 
 
+def employer_link(html):
+    # Accept only a single explicit application anchor on a known ATS.
+    from urllib.parse import urlsplit
+    from availability import visible, closed
+    if closed(html):
+        return None
+    links = set()
+    for attrs,body in re.findall(r"<a\b([^>]*)>(.*?)</a>", html, re.I|re.S):
+        if not re.search(r"\b(?:apply|application|company website)\b",visible(body),re.I):
+            continue
+        match = re.search(r"""(?:^|\s)href=["']([^"']+)["']""",attrs,re.I)
+        if not match:
+            continue
+        parts = urlsplit(unescape(match[1]))
+        if parts.scheme != "https":
+            continue
+        path = parts.path.rstrip("/")
+        if parts.netloc in ("jobs.ashbyhq.com","jobs.lever.co"):
+            if not re.fullmatch(r"/[\w.-]+/[a-fA-F0-9-]{36}(/apply|/application)?",path):
+                continue
+            path = "/".join(path.split("/")[:3]) + ("/apply" if "lever" in parts.netloc else "/application")
+        elif parts.netloc == "apply.workable.com" and re.fullmatch(r"/[\w.-]+/j/[a-zA-Z0-9]+(?:/apply)?",path):
+            path = path.removesuffix("/apply")+"/apply/"
+        elif parts.netloc in ("job-boards.greenhouse.io","boards.greenhouse.io"):
+            if not re.fullmatch(r"/[\w.-]+/jobs/\d+",path):
+                continue
+        else:
+            continue
+        links.add("https://"+parts.netloc+path)
+    return next(iter(links)) if len(links)==1 else None
+
+
 def posting(html, url, normalize):
     for raw in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S | re.I):
         row = json.loads(raw)
@@ -43,7 +75,9 @@ def posting(html, url, normalize):
         raise ValueError("Missing JobPosting")
     # Weekday can show an Apply button even when the destination has expired.
     if not has_application(html):
-        return None
+        url = employer_link(html)
+        if not url:
+            return None
     locations = row.get("jobLocation") or row.get("applicantLocationRequirements") or []
     if isinstance(locations, dict):
         locations = [locations]
@@ -69,7 +103,7 @@ def posting(html, url, normalize):
     return job
 
 
-def search(data, normalize):
+def search(data, normalize, excluded=()):
     deadline = monotonic() + 65
     cache = data / "weekday_checked.json"
     profile = read_json(data / "profile.json", {})
@@ -84,7 +118,7 @@ def search(data, normalize):
     for link in maps:
         try:
             for url, stamp in entries(link):
-                if not url.startswith(BASE) or url in current:
+                if not url.startswith(BASE) or url in current or url.rstrip("/") in excluded:
                     continue
                 current[url] = stamp
                 if checked.get(url) != stamp:
@@ -101,7 +135,7 @@ def search(data, normalize):
         urls = [unescape(u) for u in re.findall(r'href="(https://jobs\.weekday\.works/[^"]+)"', previous.read_text(encoding="utf8"))]
     for i in range(LIMIT):
         urls.extend(group[i] for group in groups if i < len(group))
-    urls = list(dict.fromkeys(urls))[:LIMIT]
+    urls = [u for u in dict.fromkeys(urls) if u in current][:LIMIT]
     jobs = []
 
     def fetch(url):
@@ -109,7 +143,7 @@ def search(data, normalize):
             return None, False
         try:
             html = read(url)
-            if not has_application(html):
+            if not has_application(html) and not employer_link(html):
                 return None, None
             return posting(html, url, normalize), True
         except HTTPError as exc:

@@ -82,6 +82,18 @@ def vernosoft_form(title):
                     for form in re.findall(r"<form\b.*?</form>", html, re.S | re.I)))
 
 
+def ashby_controls(url, html):
+    # Ashby uses a JS application panel without a native form element.
+    if not re.fullmatch(r"https://jobs\.ashbyhq\.com/[\w.-]+/[\da-fA-F-]{36}/application/?(?:\?.*)?",url) or closed(html):
+        return False
+    from bs4 import BeautifulSoup
+    doc = BeautifulSoup(html, "html.parser")
+    return bool(doc.select_one('input[type=email]:not([disabled])')
+                and doc.select_one('input[type=file]:not([disabled])')
+                and any(b.get_text(" ",strip=True).lower()=="submit application"
+                        for b in doc.select('button:not([disabled]):not([aria-disabled=true])')))
+
+
 def rendered_form(url, words):
     import shutil
     import subprocess
@@ -100,7 +112,7 @@ def rendered_form(url, words):
             return False
     html = result.stdout.decode("utf8", errors="replace")
     text = visible(html).casefold()
-    return result.returncode == 0 and all(w in text for w in words) and has_application(html)
+    return result.returncode == 0 and all(w in text for w in words) and (has_application(html) or ashby_controls(url,html))
 
 
 def verify(card):
@@ -108,6 +120,13 @@ def verify(card):
 
 
 def verification(card):
+    result = _check_once(card)
+    if result in ("HTTP 502", "HTTP 503", "HTTP 504", "timeout"):
+        return _check_once(card)
+    return result
+
+
+def _check_once(card):
     try:
         req = Request(card["url"], headers={"User-Agent": "PersonalJobSearch/1.0"})
         with urlopen(req, timeout=8) as response:
